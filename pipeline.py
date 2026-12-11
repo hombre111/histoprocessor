@@ -25,6 +25,10 @@ from skimage import measure, morphology
 import scipy as sp
 
 
+# OpenCV's internal thread pool does not survive fork() (segfault in workers on macOS),
+# and parallelism comes from the worker processes anyway.
+cv2.setNumThreads(0)
+
 WSI_EXTS = {".svs", ".tif", ".tiff", ".ndpi", ".vms", ".vmu", ".scn", ".mrxs", ".czi"}
 DEFAULT_REFERENCE_IMAGE = (
     "/well/parkkinen/users/nfw313/nucleidensityapprox/ref_image_reinhard/"
@@ -34,6 +38,49 @@ _worker_ppc_params: ppc.Parameters | None = None
 _worker_mean_ref: np.ndarray | None = None
 _worker_std_ref: np.ndarray | None = None
 _worker_stain_matrix: np.ndarray | None = None
+_worker_tile_source: Any = None
+_worker_magnification: float | None = None
+_worker_fast_slide: openslide.OpenSlide | None = None  # fast 40x reader (OpenSlide + ICC lookup)
+_worker_icc_lut: np.ndarray | None = None
+_worker_pixel_lut: np.ndarray | None = None
+_worker_nuclei_normalization: str = "tile"
+
+NUCLEI_NORMALIZATION_MODES = ("tile", "slide", "none")
+NUCLEI_FOREGROUND_THRESHOLD = 140
+# Pixel lookup table layout (one uint8 per 24-bit RGB colour):
+#   bits 0-1: positive pixel count class (0 negative, 1 weak, 2 plain, 3 strong)
+#   bit 2:    nuclei foreground (hematoxylin intensity < NUCLEI_FOREGROUND_THRESHOLD)
+LUT_CLASS_MASK = 0b011
+LUT_NUCLEI_BIT = 0b100
+LUT_DARK_BIT = 0b1000  # feature LUT only: mean RGB < 220 (counts as tissue)
+NORMALIZATION_SAMPLE_TILES = 64
+
+# Hematoxylin / DAB / null stain vectors (columns), used by nuclei and approximation.
+DEFAULT_STAIN_MATRIX = np.array([[0.65, 0.70, 0.29], [0.27, 0.57, 0.78], [0.0, 0.0, 0.0]]).T
+
+# ---- approximation mode: exact on a random sample, predict the rest from ~10x features
+APPROX_FEATURE_MAGNIFICATION = 10.0
+APPROX_SEED = 0
+APPROX_FEATURE_BATCH = 64
+APPROX_BOOSTING_ROUNDS = 100
+APPROX_LEARNING_RATE = 0.15
+APPROX_H_BINS = np.array([0, 60, 90, 110, 125, 140, 160, 190, 220, 256])
+APPROX_FEATURE_NAMES = (
+    ["frac_weak", "frac_plain", "frac_strong", "frac_hema_fg", "blobs10x", "tissue_frac", "pix_frac"]
+    + [f"mean_{c}" for c in "rgb"]
+    + [f"std_{c}" for c in "rgb"]
+    + [f"hema_hist_{i}" for i in range(len(APPROX_H_BINS) - 1)]
+)
+APPROX_LINEAR_STAIN_FEATURES = ("frac_weak", "frac_plain", "frac_strong", "frac_hema_fg", "blobs10x", "pix_frac")
+_worker_feature_slide: openslide.OpenSlide | None = None
+_worker_feature_level: int = 0
+_worker_feature_downsample: float = 1.0
+_worker_feature_lut: np.ndarray | None = None
+_worker_feature_full_pixels: int = 1
+_worker_feature_hema_lut: np.ndarray | None = None
+_worker_feature_blob_min_size: int = 6
+
+TILE_BATCH_SIZE = 16
 
 
 def log(message: str) -> None:
@@ -42,16 +89,425 @@ def log(message: str) -> None:
 
 
 def _worker_init(
+    slide_path: str,
+    magnification: float,
     ppc_params_dict: dict[str, Any] | None,
     mean_ref: np.ndarray | None,
     std_ref: np.ndarray | None,
     stain_matrix: np.ndarray | None,
+    pixel_lut: np.ndarray | None = None,
+    nuclei_normalization: str = "tile",
+    feature_config: dict[str, Any] | None = None,
+    reader_config: dict[str, Any] | None = None,
 ) -> None:
+    global _worker_fast_slide, _worker_icc_lut
+    if reader_config is not None and reader_config.get("fast"):
+        _worker_fast_slide = openslide.OpenSlide(slide_path)
+        _worker_icc_lut = reader_config.get("icc_lut")
     global _worker_ppc_params, _worker_mean_ref, _worker_std_ref, _worker_stain_matrix
+    global _worker_tile_source, _worker_magnification, _worker_pixel_lut, _worker_nuclei_normalization
+    _worker_pixel_lut = pixel_lut
+    _worker_nuclei_normalization = nuclei_normalization
+    if feature_config is not None:
+        global _worker_feature_slide, _worker_feature_level, _worker_feature_downsample
+        global _worker_feature_lut, _worker_feature_full_pixels, _worker_feature_hema_lut
+        _worker_feature_hema_lut = feature_config.get("hema_lut")
+        _worker_feature_slide = openslide.OpenSlide(slide_path)
+        _worker_feature_level = int(feature_config["level"])
+        _worker_feature_downsample = float(_worker_feature_slide.level_downsamples[_worker_feature_level])
+        _worker_feature_lut = feature_config["lut"]
+        _worker_feature_full_pixels = int(feature_config["full_pixels"])
+        global _worker_feature_blob_min_size
+        _worker_feature_blob_min_size = int(feature_config.get("blob_min_size", 6))
     _worker_ppc_params = ppc.Parameters(**ppc_params_dict) if ppc_params_dict else None
     _worker_mean_ref = mean_ref
     _worker_std_ref = std_ref
     _worker_stain_matrix = stain_matrix
+    # Each worker keeps its own tile source and decodes its own tiles, so JPEG
+    # decoding runs on every core and only tile coordinates cross processes.
+    # large_image applies the slide's ICC profile (-> sRGB, perceptual) by default;
+    # the fast reader reproduces that with a lookup table (pixel-identical).
+    _worker_tile_source = large_image.getTileSource(slide_path, noCache=True)
+    _worker_magnification = magnification
+
+
+def plan_tile_grid(
+    slide_size: tuple[int, int],
+    scale: float,
+    tile_size: int,
+    magnification: float,
+) -> tuple[list[list[dict[str, Any]]], tuple[int, int]]:
+    """Lay out the analysis tile grid.
+
+    `scale` is analysis pixels per level-0 pixel (requested / native magnification).
+    Tile x/y/width/height are in analysis pixels; gx/gy/gwidth/gheight are level-0
+    pixels, matching large_image's tile_info keys.
+    Returns grid[ty][tx] of tile specs and the analysis-space slide size.
+    """
+    slide_w, slide_h = slide_size
+    out_w = max(1, int(round(slide_w * scale)))
+    out_h = max(1, int(round(slide_h * scale)))
+    tiles_x = int(np.ceil(out_w / tile_size))
+    tiles_y = int(np.ceil(out_h / tile_size))
+    grid: list[list[dict[str, Any]]] = []
+    for ty in range(tiles_y):
+        row = []
+        oy = ty * tile_size
+        oh = min(tile_size, out_h - oy)
+        gy = int(round(oy / scale))
+        gh = max(1, min(slide_h - gy, int(round(oh / scale))))
+        for tx in range(tiles_x):
+            ox = tx * tile_size
+            ow = min(tile_size, out_w - ox)
+            gx = int(round(ox / scale))
+            gw = max(1, min(slide_w - gx, int(round(ow / scale))))
+            row.append(
+                {
+                    "x": ox,
+                    "y": oy,
+                    "width": ow,
+                    "height": oh,
+                    "gx": gx,
+                    "gy": gy,
+                    "gwidth": gw,
+                    "gheight": gh,
+                    "magnification": magnification,
+                    "tile_position": {"level_x": tx, "level_y": ty, "position": ty * tiles_x + tx},
+                }
+            )
+        grid.append(row)
+    return grid, (out_w, out_h)
+
+
+def build_icc_lut(slide: openslide.OpenSlide) -> np.ndarray | None:
+    """Slide ICC profile -> sRGB (perceptual) for all 2**24 colours, as large_image applies it.
+
+    Returns None when the slide has no ICC profile (large_image then returns raw pixels).
+    """
+    import PIL.Image
+    import PIL.ImageCms
+
+    icc = slide.color_profile
+    if icc is None:
+        return None
+    srgb = PIL.ImageCms.createProfile("sRGB")
+    transform = PIL.ImageCms.buildTransformFromOpenProfiles(
+        icc, srgb, "RGBA", "RGBA", renderingIntent=PIL.ImageCms.Intent.PERCEPTUAL
+    )
+    idx = np.arange(1 << 24, dtype=np.uint32)
+    rgba = np.stack(
+        [(idx >> 16) & 255, (idx >> 8) & 255, idx & 255, np.full_like(idx, 255)], axis=-1
+    ).astype(np.uint8)
+    img = PIL.Image.fromarray(rgba.reshape(4096, 4096, 4), "RGBA")
+    PIL.ImageCms.applyTransform(img, transform, inPlace=True)
+    return np.asarray(img)[..., :3].reshape(-1, 3).copy()
+
+
+def read_tile(spec: dict[str, Any]) -> np.ndarray:
+    """Read one tile; pixel-identical to large_image's tileIterator output (RGB bands)."""
+    if _worker_fast_slide is not None:
+        # One OpenSlide read at level 0 + the ICC lookup: same pixels as large_image,
+        # about half the time (results/09_feature_and_exact_tile_speed/reader_check.txt).
+        rgb = np.asarray(
+            _worker_fast_slide.read_region((spec["gx"], spec["gy"]), 0, (spec["gwidth"], spec["gheight"]))
+        )[..., :3]
+        if _worker_icc_lut is None:
+            return np.ascontiguousarray(rgb)
+        idx = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
+        return _worker_icc_lut[idx]
+    assert _worker_tile_source is not None
+    region, _ = _worker_tile_source.getRegion(
+        region=dict(
+            left=spec["gx"],
+            top=spec["gy"],
+            width=spec["gwidth"],
+            height=spec["gheight"],
+            units="base_pixels",
+        ),
+        scale=dict(magnification=_worker_magnification),
+        format=large_image.tilesource.TILE_FORMAT_NUMPY,
+    )
+    return np.asarray(region)
+
+
+DEFAULT_APPROX_OPTIONS: dict[str, Any] = {
+    # Each switch is recorded in approximation.json. Defaults = best measured setting
+    # (results/05_approximation_improvements, config v7_stratified_safeskip).
+    "fast_features": True,  # LUT hematoxylin histogram, float32 stats, 2x2 block reads
+    "skip_empty": True,  # blank glass at 10x -> 0, never sampled
+    "sampling": "stratified",  # "random" | "stratified" (sorted by 10x proxies, systematic sample)
+    "nuclei_loss": "squared_error",  # "squared_error" | "poisson" (tested: no better)
+    "stain_model": "D",  # "D" (linear + boosted residual) | "poisson" (tested: worse)
+    "fit_threads": 1,  # threads for model fitting (tested: no faster)
+    "exact_count": None,  # fixed number of exact tiles (overrides the fraction when set)
+    "feature_magnification": 10.0,  # magnification of the low-resolution feature read (2.5x tested: worse)
+    "feature_reads": "strips",  # "blocks" (2x2 tiles per read) | "strips" (2 tile rows per read)
+    "exact_batch": TILE_BATCH_SIZE,  # tiles per exact-pipeline task
+}
+
+
+def _lut_cache_dir() -> Path:
+    path = Path(os.environ.get("HISTOPROCESSOR_CACHE", Path.home() / ".cache" / "histoprocessor"))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cached_lut(key: dict[str, Any], build) -> np.ndarray:
+    """Build a 2**24 lookup table once and reuse it from disk (depends only on parameters)."""
+    import hashlib
+
+    digest = hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    path = _lut_cache_dir() / f"lut_{digest}.npy"
+    if path.exists():
+        return np.load(path)
+    lut = build()
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp.npy")
+    np.save(tmp, lut)
+    os.replace(tmp, path)
+    return lut
+
+
+def build_hema_lut(stain_matrix: np.ndarray) -> np.ndarray:
+    """Hematoxylin channel intensity (uint8, as color_deconvolution's Stains[..., 0]) for every colour."""
+    lut = np.zeros(1 << 24, dtype=np.uint8)
+    for start, colors in _all_rgb_colors():
+        lut[start : start + colors.shape[0]] = (
+            htk.preprocessing.color_deconvolution.color_deconvolution(colors, stain_matrix).Stains[:, 0, 0]
+        )
+    return lut
+
+
+def compute_tile_features(tile_rgb: np.ndarray, lut: np.ndarray, full_pixels: int) -> np.ndarray:
+    """Cheap low-resolution features for one tile (see APPROX_FEATURE_NAMES)."""
+    codes = pixel_codes(tile_rgb, lut)
+    cls = codes & LUT_CLASS_MASK
+    n = cls.size
+    fg = (codes & LUT_NUCLEI_BIT) > 0
+    fgf = sp.ndimage.binary_fill_holes(fg)
+    fgf = morphology.remove_small_objects(fgf, min_size=6)
+    blobs = int(measure.label(fgf).max())
+    hema = htk.preprocessing.color_deconvolution.color_deconvolution(tile_rgb, DEFAULT_STAIN_MATRIX).Stains[:, :, 0]
+    hist = np.histogram(hema, bins=APPROX_H_BINS)[0] / n
+    flat = tile_rgb.reshape(-1, 3)
+    return np.concatenate(
+        [
+            [(cls == 1).mean(), (cls == 2).mean(), (cls == 3).mean(), fg.mean(), blobs,
+             (tile_rgb.mean(axis=2) < 220).mean(), n / full_pixels],
+            flat.mean(0),
+            flat.std(0),
+            hist,
+        ]
+    )
+
+
+def compute_tile_features_fast(
+    tile_rgb: np.ndarray, lut: np.ndarray, hema_lut: np.ndarray, full_pixels: int, blob_min_size: int = 6
+) -> np.ndarray:
+    """Same features as compute_tile_features, from lookups and histograms (no deconvolution)."""
+    rgb = tile_rgb[..., :3]
+    idx = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
+    codes = lut[idx]
+    n = codes.size
+    code_counts = np.bincount(codes.ravel(), minlength=16)
+    cls_counts = np.array([code_counts[[c, c | 4, c | 8, c | 12]].sum() for c in range(4)])
+    fg = (codes & LUT_NUCLEI_BIT) > 0
+    blobs = count_objects_fast(fg, blob_min_size, None)
+    cum = np.concatenate([[0], np.cumsum(np.bincount(hema_lut[idx].ravel(), minlength=256))])
+    hist = (cum[APPROX_H_BINS[1:]] - cum[APPROX_H_BINS[:-1]]) / n
+    values = np.arange(256, dtype=np.float64)
+    means, stds = np.empty(3), np.empty(3)
+    for c in range(3):
+        counts = np.bincount(rgb[..., c].ravel(), minlength=256)
+        means[c] = counts @ values / n
+        stds[c] = np.sqrt(max(0.0, counts @ (values * values) / n - means[c] ** 2))
+    dark = code_counts[8:16].sum() / n  # needs a feature LUT built with dark_bit=True
+    return np.concatenate(
+        [
+            [cls_counts[1] / n, cls_counts[2] / n, cls_counts[3] / n, fg.mean(), blobs, dark, n / full_pixels],
+            means,
+            stds,
+            hist,
+        ]
+    )
+
+
+def _features_for(tile: np.ndarray) -> np.ndarray:
+    if _worker_feature_hema_lut is not None:
+        return compute_tile_features_fast(
+            tile, _worker_feature_lut, _worker_feature_hema_lut, _worker_feature_full_pixels, _worker_feature_blob_min_size
+        )
+    return compute_tile_features(tile, _worker_feature_lut, _worker_feature_full_pixels)
+
+
+def _feature_batch(groups: list[list[tuple[int, dict[str, Any]]]]) -> list[tuple[int, np.ndarray | None]]:
+    """Features for groups of tiles; a multi-tile group is read as one block (one JPEG decode)."""
+    assert _worker_feature_slide is not None and _worker_feature_lut is not None
+    ds = _worker_feature_downsample
+    out = []
+    for group in groups:
+        try:
+            if len(group) == 1:
+                index, spec = group[0]
+                w = max(1, int(np.ceil(spec["gwidth"] / ds)))
+                h = max(1, int(np.ceil(spec["gheight"] / ds)))
+                tile = np.asarray(
+                    _worker_feature_slide.read_region((spec["gx"], spec["gy"]), _worker_feature_level, (w, h))
+                )[..., :3]
+                out.append((index, _features_for(tile)))
+                continue
+            gx0 = min(s["gx"] for _, s in group)
+            gy0 = min(s["gy"] for _, s in group)
+            gx1 = max(s["gx"] + s["gwidth"] for _, s in group)
+            gy1 = max(s["gy"] + s["gheight"] for _, s in group)
+            block = np.asarray(
+                _worker_feature_slide.read_region(
+                    (gx0, gy0),
+                    _worker_feature_level,
+                    (max(1, int(np.ceil((gx1 - gx0) / ds))), max(1, int(np.ceil((gy1 - gy0) / ds)))),
+                )
+            )[..., :3]
+            for index, spec in group:
+                ox = int(round((spec["gx"] - gx0) / ds))
+                oy = int(round((spec["gy"] - gy0) / ds))
+                w = max(1, int(np.ceil(spec["gwidth"] / ds)))
+                h = max(1, int(np.ceil(spec["gheight"] / ds)))
+                out.append((index, _features_for(block[oy : oy + h, ox : ox + w])))
+        except Exception:
+            out.extend((index, None) for index, _ in group)
+    return out
+
+
+def group_feature_items(
+    kept_specs: list[dict[str, Any]], blocks: bool, factor: int = 2
+) -> list[list[tuple[int, dict[str, Any]]]]:
+    """Single tiles, or factor x factor tile blocks (one stored JPEG tile at the feature level)."""
+    if blocks == "strips":
+        rows: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        for i, s in enumerate(kept_specs):
+            rows.setdefault(s["tile_position"]["level_y"] // max(1, factor), []).append((i, s))
+        return [sorted(rows[k], key=lambda t: t[1]["gx"]) for k in sorted(rows)]
+    if not blocks or factor <= 1:
+        return [[(i, s)] for i, s in enumerate(kept_specs)]
+    groups: dict[tuple[int, int], list[tuple[int, dict[str, Any]]]] = {}
+    for i, s in enumerate(kept_specs):
+        key = (s["tile_position"]["level_y"] // factor, s["tile_position"]["level_x"] // factor)
+        groups.setdefault(key, []).append((i, s))
+    return [groups[k] for k in sorted(groups)]
+
+
+def neighbour_mean(features: np.ndarray, positions: np.ndarray, grid_shape: tuple[int, int]) -> np.ndarray:
+    """Mean of each feature over the (up to 8) neighbouring tiles that have features."""
+    g = np.zeros(grid_shape + (features.shape[1],))
+    c = np.zeros(grid_shape)
+    g[positions[:, 0], positions[:, 1]] = features
+    c[positions[:, 0], positions[:, 1]] = 1.0
+    pg, pc = np.pad(g, ((1, 1), (1, 1), (0, 0))), np.pad(c, 1)
+    hh, ww = grid_shape
+    offsets = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0)]
+    sg = sum(pg[1 + dy : 1 + dy + hh, 1 + dx : 1 + dx + ww] for dy, dx in offsets)
+    sc = sum(pc[1 + dy : 1 + dy + hh, 1 + dx : 1 + dx + ww] for dy, dx in offsets)
+    return (sg / np.maximum(sc, 1)[..., None])[positions[:, 0], positions[:, 1]]
+
+
+def empty_at_low_res(features: np.ndarray) -> np.ndarray:
+    """Blank glass at 10x: no pixel darker than 220 (mean RGB) and no positive-stain pixel.
+
+    A hematoxylin-threshold rule was tried first and dropped real nuclei. Tiles
+    blank at 10x still get 1-4 "nuclei" from the exact pipeline, but those come from
+    per-tile Reinhard normalization amplifying glass noise (see results/05_...).
+    """
+    f = {name: j for j, name in enumerate(APPROX_FEATURE_NAMES)}
+    stained = features[:, f["frac_weak"]] + features[:, f["frac_plain"]] + features[:, f["frac_strong"]]
+    return (stained == 0) & (features[:, f["tissue_frac"]] == 0)
+
+
+def stratified_systematic_sample(features: np.ndarray, candidates: np.ndarray, n: int, rng) -> np.ndarray:
+    """Equal-probability sample spread over the range of the 10x nuclei and stain proxies.
+
+    Candidates are binned into deciles of the nuclei proxy, sorted within each bin by
+    the stain proxy (alternating direction), and sampled systematically from a random
+    start, so every part of the joint distribution is represented.
+    """
+    f = {name: j for j, name in enumerate(APPROX_FEATURE_NAMES)}
+    nuc = features[candidates, f["frac_hema_fg"]]
+    stain = features[candidates, f["frac_weak"]] + features[candidates, f["frac_plain"]] + features[candidates, f["frac_strong"]]
+    tie = rng.random(len(candidates))
+    nuc_bin = np.minimum((np.argsort(np.argsort(nuc + 1e-12 * tie)) * 10) // max(1, len(candidates)), 9)
+    stain_key = np.where(nuc_bin % 2 == 0, stain, -stain)
+    order = np.lexsort((tie, stain_key, nuc_bin))
+    step = len(candidates) / n
+    picks = (rng.uniform(0, step) + step * np.arange(n)).astype(int)
+    return np.sort(candidates[order[np.minimum(picks, len(candidates) - 1)]])
+
+
+def _hgb(loss: str = "squared_error"):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    # 100 rounds at rate 0.15: ~3x faster than 300 at 0.05 with ~0.1-0.2 pt higher tile error
+    # (results/07_fit_speed).
+    return HistGradientBoostingRegressor(
+        loss=loss, max_iter=APPROX_BOOSTING_ROUNDS, learning_rate=APPROX_LEARNING_RATE, random_state=APPROX_SEED
+    )
+
+
+def _fit_model_a(x: np.ndarray, y: np.ndarray, loss: str = "squared_error"):
+    """Option A: gradient-boosted trees on the 10x features."""
+    model = _hgb(loss).fit(x, y)
+    return lambda xx, xx_nb=None: model.predict(xx)
+
+
+def _fit_model_d(x: np.ndarray, x_nb: np.ndarray, y: np.ndarray):
+    """Option D: linear fit on 10x stain/nuclei fractions + boosted trees on the residual."""
+    from sklearn.linear_model import LinearRegression
+
+    cols = [APPROX_FEATURE_NAMES.index(k) for k in APPROX_LINEAR_STAIN_FEATURES]
+    lin = LinearRegression().fit(x[:, cols], y)
+    resid = _hgb().fit(x_nb, y - lin.predict(x[:, cols]))
+    return lambda xx, xx_nb: lin.predict(xx[:, cols]) + resid.predict(xx_nb)
+
+
+def _fit_model_poisson_nb(x: np.ndarray, x_nb: np.ndarray, y: np.ndarray):
+    """Boosted trees with Poisson loss on features + neighbour features (non-negative targets)."""
+    model = _hgb("poisson").fit(x_nb, y)
+    return lambda xx, xx_nb: model.predict(xx_nb)
+
+
+def approximation_cv(fit, x, x_nb, y, folds: int = 3) -> tuple[dict[str, float], np.ndarray]:
+    """K-fold check on the exact sample: estimated error and out-of-fold predictions."""
+    from sklearn.model_selection import KFold
+
+    pred = np.zeros_like(y, dtype=float)
+    for tr, te in KFold(folds, shuffle=True, random_state=APPROX_SEED).split(x):
+        f = fit(x[tr], x_nb[tr], y[tr])
+        pred[te] = f(x[te], x_nb[te])
+    pred = np.clip(pred, 0, None)
+    err = pred - y
+    denom = y.mean() if y.mean() else 1.0
+    r = float(np.corrcoef(y, pred)[0, 1]) if y.std() > 0 and pred.std() > 0 else float("nan")
+    return {
+        "r": r,
+        "mae": float(np.abs(err).mean()),
+        "mae_rel_mean": float(np.abs(err).mean() / denom),
+        "sum_err_pct": float(100 * err.sum() / (y.sum() or 1.0)),
+    }, pred
+
+
+def _process_tile_batch(specs: list[dict[str, Any]], run_stain: bool, run_nuclei: bool) -> list[dict[str, Any]]:
+    results = []
+    for spec in specs:
+        try:
+            tile_info = dict(spec, tile=read_tile(spec))
+        except Exception as exc:
+            coord = add_tile_metadata({}, spec)
+            errors = {}
+            if run_stain:
+                errors["stain"] = f"read failed: {exc}"
+            if run_nuclei:
+                errors["nuclei"] = f"read failed: {exc}"
+            results.append({"coord": coord, "stain": None, "nuclei": None, "errors": errors, "bands": 4})
+            continue
+        results.append(_process_tile_worker(tile_info, run_stain, run_nuclei))
+    return results
 
 
 def pad_center_2d(arr: np.ndarray, target_hw=(1024, 1024), pad_value=0) -> np.ndarray:
@@ -287,14 +743,121 @@ def extract_nuclei(
         stain_matrix,
     ).Stains
     im_nuclei_stain = im_stains[:, :, 0]
-    foreground_threshold = 140
-    im_fgnd_mask = sp.ndimage.binary_fill_holes(im_nuclei_stain < foreground_threshold)
+    nuclei_count = count_nuclei_in_foreground(im_nuclei_stain < NUCLEI_FOREGROUND_THRESHOLD)
+    return add_tile_metadata({"nuclei_count": nuclei_count}, tile_info)
+
+
+def count_objects_fast(foreground: np.ndarray, min_size: int, hole_area: int | None) -> int:
+    """OpenCV version of fill holes -> remove small objects -> [remove small holes] -> count (8-conn).
+
+    Gives counts identical to the scikit-image chain below with scikit-image 0.26, where the
+    deprecated min_size / area_threshold arguments remove sizes <= the value (checked on 600
+    real tiles, results/09_feature_and_exact_tile_speed/morphology_check.txt).
+    """
+    fg = foreground.astype(np.uint8)
+    n, lab = cv2.connectedComponents(1 - fg, connectivity=4)
+    border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    is_hole = np.ones(n, bool)
+    is_hole[border] = False
+    is_hole[0] = False
+    filled = fg | is_hole[lab].astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(filled, connectivity=4)
+    keep = stats[:, cv2.CC_STAT_AREA] > min_size
+    keep[0] = False
+    mask = keep[lab].astype(np.uint8)
+    if hole_area is not None:
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
+        small = stats[:, cv2.CC_STAT_AREA] <= hole_area
+        small[0] = False
+        mask = mask | small[lab].astype(np.uint8)
+    return int(cv2.connectedComponents(mask, connectivity=8)[0] - 1)
+
+
+def count_nuclei_in_foreground(foreground: np.ndarray) -> int:
+    return count_objects_fast(foreground, min_size=100, hole_area=50)
+
+
+def count_nuclei_in_foreground_skimage(foreground: np.ndarray) -> int:
+    """Original scikit-image implementation, kept for reference/testing."""
+    im_fgnd_mask = sp.ndimage.binary_fill_holes(foreground)
     nuclei_mask = morphology.remove_small_objects(im_fgnd_mask, min_size=100)
     nuclei_mask = morphology.remove_small_holes(nuclei_mask, area_threshold=50)
     labeled = measure.label(nuclei_mask)
-    nuclei_count = int(labeled.max())
+    return int(labeled.max())
 
-    return add_tile_metadata({"nuclei_count": nuclei_count}, tile_info)
+
+def _all_rgb_colors(chunk_bits: int = 20):
+    """Yield (start_index, colours) over all 2**24 RGB colours as (N, 1, 3) uint8 images."""
+    step = 1 << chunk_bits
+    for start in range(0, 1 << 24, step):
+        idx = np.arange(start, start + step, dtype=np.uint32)
+        rgb = np.stack([(idx >> 16) & 255, (idx >> 8) & 255, idx & 255], axis=-1).astype(np.uint8)
+        yield start, rgb[:, None, :]
+
+
+def build_pixel_lut(
+    ppc_params: ppc.Parameters | None,
+    stain_matrix: np.ndarray | None,
+    normalization_stats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+    dark_bit: bool = False,
+) -> np.ndarray:
+    """Precompute every per-pixel decision for all 2**24 colours.
+
+    The positive pixel count is purely per-pixel, so its LUT entries are exact.
+    Nuclei foreground is per-pixel only when normalization is fixed for the
+    whole slide (or absent): pass normalization_stats=(src_mu, src_sigma,
+    target_mu, target_sigma) for slide-level Reinhard, or None for none.
+    """
+    lut = np.zeros(1 << 24, dtype=np.uint8)
+    for start, colors in _all_rgb_colors():
+        codes = np.zeros(colors.shape[0], dtype=np.uint8)
+        if ppc_params is not None:
+            _, labels = ppc.count_image(colors, ppc_params)
+            codes |= labels[:, 0].astype(np.uint8)
+        if stain_matrix is not None:
+            rgb = colors
+            if normalization_stats is not None:
+                src_mu, src_sigma, target_mu, target_sigma = normalization_stats
+                rgb = htk.preprocessing.color_normalization.reinhard(
+                    colors, target_mu, target_sigma, src_mu=src_mu, src_sigma=src_sigma
+                )
+            hema = htk.preprocessing.color_deconvolution.color_deconvolution(rgb, stain_matrix).Stains[:, 0, 0]
+            codes |= np.where(hema < NUCLEI_FOREGROUND_THRESHOLD, LUT_NUCLEI_BIT, 0).astype(np.uint8)
+        if dark_bit:
+            codes |= np.where(colors[:, 0, :].sum(axis=1, dtype=np.uint16) < 660, LUT_DARK_BIT, 0).astype(np.uint8)
+        lut[start : start + colors.shape[0]] = codes
+    return lut
+
+
+def pixel_codes(tile_np: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    rgb = tile_np[..., :3]
+    idx = (rgb[..., 0].astype(np.uint32) << 16) | (rgb[..., 1].astype(np.uint32) << 8) | rgb[..., 2]
+    return lut[idx]
+
+
+def extract_stain_from_codes(tile_np: np.ndarray, codes: np.ndarray, tile_info: dict[str, Any]) -> dict[str, Any]:
+    """Same statistics as ppc.count_image, using precomputed pixel classes."""
+    classes = codes & LUT_CLASS_MASK
+    positive = classes > 0
+    # Intensity exactly as histomicstk's rgb_to_hsi computes it, for positive pixels only.
+    intensity = (tile_np[..., :3][positive] / 255).mean(axis=1)
+    positive_classes = classes[positive]
+    counts, sums = [], []
+    for label in (ppc.Labels.WEAK, ppc.Labels.PLAIN, ppc.Labels.STRONG):
+        sel = positive_classes == label
+        counts.append(int(np.count_nonzero(sel)))
+        sums.append(float(np.sum(intensity[sel])))
+    totals = ppc.OutputTotals(
+        NumberWeakPositive=counts[0],
+        NumberPositive=counts[1],
+        NumberStrongPositive=counts[2],
+        NumberTotalPixels=int(tile_np.shape[0] * tile_np.shape[1]),
+        IntensitySumWeakPositive=sums[0],
+        IntensitySumPositive=sums[1],
+        IntensitySumStrongPositive=sums[2],
+    )
+    stats = ppc._totals_to_stats(totals)
+    return add_tile_metadata(stats._asdict(), tile_info)
 
 
 def _process_tile_worker(tile_info: dict[str, Any], run_stain: bool, run_nuclei: bool) -> dict[str, Any]:
@@ -307,14 +870,31 @@ def _process_tile_worker(tile_info: dict[str, Any], run_stain: bool, run_nuclei:
         "bands": int(tile_np.shape[2]) if tile_np.ndim == 3 else 1,
     }
 
+    codes = None
+    if _worker_pixel_lut is not None:
+        try:
+            codes = pixel_codes(tile_np, _worker_pixel_lut)
+        except Exception as exc:
+            result["errors"]["lut"] = str(exc)
+
     if run_stain:
         try:
-            assert _worker_ppc_params is not None
-            result["stain"] = extract_stain(tile_np, tile_info, _worker_ppc_params)
+            if codes is not None:
+                result["stain"] = extract_stain_from_codes(tile_np, codes, tile_info)
+            else:
+                assert _worker_ppc_params is not None
+                result["stain"] = extract_stain(tile_np, tile_info, _worker_ppc_params)
         except Exception as exc:
             result["errors"]["stain"] = str(exc)
 
-    if run_nuclei:
+    if run_nuclei and _worker_nuclei_normalization != "tile":
+        try:
+            assert codes is not None
+            count = count_nuclei_in_foreground((codes & LUT_NUCLEI_BIT) > 0)
+            result["nuclei"] = add_tile_metadata({"nuclei_count": count}, tile_info)
+        except Exception as exc:
+            result["errors"]["nuclei"] = str(exc)
+    elif run_nuclei:
         try:
             assert _worker_mean_ref is not None
             assert _worker_std_ref is not None
@@ -451,6 +1031,7 @@ def save_nuclei_outputs(
     reference_image: str,
     bands: int,
     tile_size: int,
+    normalization: str = "reinhard-tile",
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = slide_path.stem
@@ -474,7 +1055,7 @@ def save_nuclei_outputs(
         "preview_tif": str(preview_path),
         "transform": transform,
         "reference_image": reference_image,
-        "normalization": "reinhard",
+        "normalization": normalization,
         "bands": int(bands),
         "tile_size": int(tile_size),
         "reverse_mapping": {
@@ -596,7 +1177,31 @@ class UnifiedSlideProcessor:
         tile_size: int = 512,
         workers: int | None = None,
         reference_image: str = DEFAULT_REFERENCE_IMAGE,
+        nuclei_normalization: str = "tile",
+        approximate_fraction: float | None = None,
+        approx_options: dict[str, Any] | None = None,
+        start_method: str = "fork",
+        reader: str = "fast",
     ) -> None:
+        if reader not in ("fast", "large_image"):
+            raise ValueError("reader must be fast or large_image")
+        self.reader = reader
+        if start_method not in ("spawn", "fork", "forkserver"):
+            raise ValueError("start_method must be spawn, fork or forkserver")
+        self.start_method = start_method
+        # approximate_fraction < 1: share of tissue tiles computed exactly;
+        # >= 1: number of exact tiles (all candidates if a slide has fewer).
+        if approximate_fraction is not None and approximate_fraction <= 0:
+            raise ValueError("approximate_fraction must be > 0 (fraction < 1, or a tile count >= 1)")
+        self.approximate_fraction = approximate_fraction
+        unknown = set(approx_options or {}) - set(DEFAULT_APPROX_OPTIONS)
+        if unknown:
+            raise ValueError(f"Unknown approximation options: {sorted(unknown)}")
+        self.approx_options = {**DEFAULT_APPROX_OPTIONS, **(approx_options or {})}
+        self.approximation_report: dict[str, Any] | None = None
+        if nuclei_normalization not in NUCLEI_NORMALIZATION_MODES:
+            raise ValueError(f"nuclei_normalization must be one of {NUCLEI_NORMALIZATION_MODES}")
+        self.nuclei_normalization = nuclei_normalization
         self.slide_path = Path(slide_path).resolve()
         self.output_root = Path(output_root).resolve()
         self.run_clahe_stage = run_clahe
@@ -652,16 +1257,189 @@ class UnifiedSlideProcessor:
         ).T
         return mean_ref, std_ref, stain_matrix
 
+    def _slide_lab_stats(self, kept_specs: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
+        """LAB mean/std over a fixed random sample of full-size tissue tiles."""
+        full = [s for s in kept_specs if s["width"] == self.tile_size and s["height"] == self.tile_size]
+        if not full:
+            raise ValueError("No full-size tissue tiles available for slide-level normalization")
+        rng = np.random.default_rng(0)
+        picks = rng.choice(len(full), size=min(NORMALIZATION_SAMPLE_TILES, len(full)), replace=False)
+        source = large_image.getTileSource(str(self.slide_path), noCache=True)
+        tiles = []
+        for i in sorted(picks):
+            spec = full[i]
+            region, _ = source.getRegion(
+                region=dict(left=spec["gx"], top=spec["gy"], width=spec["gwidth"], height=spec["gheight"], units="base_pixels"),
+                scale=dict(magnification=self.magnification),
+                format=large_image.tilesource.TILE_FORMAT_NUMPY,
+            )
+            tiles.append(np.asarray(region)[..., :3])
+        src_mu, src_sigma = htk.preprocessing.color_conversion.lab_mean_std(np.concatenate(tiles, axis=0))
+        log(f"Slide-level Reinhard stats from {len(tiles)} tissue tiles: mu={np.round(src_mu, 3)} sigma={np.round(src_sigma, 3)}")
+        return np.asarray(src_mu), np.asarray(src_sigma)
+
+    def _n_exact(self, n_candidates: int) -> int:
+        """Number of exact tiles: exact_count option, else a count (>= 1) or a fraction (< 1)."""
+        if self.approx_options.get("exact_count"):
+            n = int(self.approx_options["exact_count"])
+        elif self.approximate_fraction >= 1:
+            n = int(self.approximate_fraction)
+        else:
+            n = int(round(self.approximate_fraction * n_candidates))
+        return max(1, min(n_candidates, n))
+
+    def _approximate_remaining(
+        self,
+        status: SlideStatus,
+        kept_specs: list[dict[str, Any]],
+        exact_index: np.ndarray,
+        features: np.ndarray,
+        empty: np.ndarray,
+        stain_records: list[dict[str, Any]],
+        nuclei_records: list[dict[str, Any]],
+    ) -> None:
+        """Fit per-slide models on the exact tiles and append predicted records for the rest."""
+        from threadpoolctl import threadpool_limits
+
+        opts = self.approx_options
+        fit_started = time.monotonic()
+        positions = np.array([[s["tile_position"]["level_y"], s["tile_position"]["level_x"]] for s in kept_specs])
+        grid_shape = (int(positions[:, 0].max()) + 1, int(positions[:, 1].max()) + 1)
+        bad_features = ~np.isfinite(features).all(axis=1)
+        features = np.nan_to_num(features)
+        features_nb = np.hstack([features, neighbour_mean(features, positions, grid_shape)])
+        totals_px = np.array([s["width"] * s["height"] for s in kept_specs], dtype=float)
+
+        # Exact targets, keyed by tile position (records arrive in completion order).
+        pos_of = {s["tile_position"]["position"]: i for i, s in enumerate(kept_specs)}
+        y = {k: np.full(len(kept_specs), np.nan) for k in ("nuclei_count", "NumberPositive", "IntensitySumPositive")}
+        for rec in nuclei_records:
+            i = pos_of.get(rec.get("tile_position_position"))
+            if i is not None and rec.get("nuclei_count") is not None:
+                y["nuclei_count"][i] = rec["nuclei_count"]
+        for rec in stain_records:
+            i = pos_of.get(rec.get("tile_position_position"))
+            if i is not None and rec.get("NumberTotalPixels"):
+                y["NumberPositive"][i] = rec.get("NumberPositive", np.nan)
+                y["IntensitySumPositive"][i] = rec.get("IntensitySumPositive", np.nan)
+
+        is_exact = np.zeros(len(kept_specs), bool)
+        is_exact[exact_index] = True
+        train = is_exact & ~bad_features & np.all([np.isfinite(v) for v in y.values()], axis=0)
+        predict = ~is_exact & ~empty
+        zero = ~is_exact & empty
+        x, xn = features, features_nb
+
+        nuclei_loss = opts["nuclei_loss"]
+        fits = {"nuclei_count": lambda a, b, t: _fit_model_a(a, t, loss=nuclei_loss)}
+        if opts["stain_model"] == "poisson":
+            fits["NumberPositive"] = _fit_model_poisson_nb
+            fits["IntensitySumPositive"] = _fit_model_poisson_nb
+            to_target = {"NumberPositive": lambda v, tot: v, "IntensitySumPositive": lambda v, tot: v}
+        else:  # D, trained on the fraction positive as validated
+            fits["NumberPositive"] = _fit_model_d
+            fits["IntensitySumPositive"] = _fit_model_d
+            to_target = {"NumberPositive": lambda v, tot: v / tot, "IntensitySumPositive": lambda v, tot: v}
+        to_target["nuclei_count"] = lambda v, tot: v
+        from_target = {
+            "nuclei_count": lambda v, tot: v,
+            "NumberPositive": (lambda v, tot: v * tot) if opts["stain_model"] == "D" else (lambda v, tot: v),
+            "IntensitySumPositive": lambda v, tot: v,
+        }
+
+        log("[timing] targets assembled, fitting models")
+        cv, preds, totals = {}, {}, {}
+        n_train, n_pred = int(train.sum()), int(predict.sum())
+        with threadpool_limits(limits=int(opts["fit_threads"])):
+            for name, fit in fits.items():
+                target = to_target[name](y[name][train], totals_px[train])
+                cv[name], oof = approximation_cv(fit, x[train], xn[train], target)
+                model = fit(x[train], xn[train], target)
+                raw = np.clip(model(x[predict], xn[predict]), 0, None)
+                if name == "NumberPositive" and opts["stain_model"] == "D":
+                    raw = np.clip(raw, 0, 1)
+                preds[name] = from_target[name](raw, totals_px[predict])
+                # Model-assisted (difference) estimator of the slide total, with a 95% interval.
+                resid = y[name][train] - from_target[name](oof, totals_px[train])
+                map_total = float(np.nansum(y[name][is_exact]) + preds[name].sum())
+                correction = n_pred * float(resid.mean()) if n_train else 0.0
+                fpc = max(0.0, 1.0 - n_train / max(1, n_train + n_pred))
+                se = n_pred * float(resid.std(ddof=1)) / np.sqrt(max(1, n_train)) * np.sqrt(fpc) if n_train > 1 else float("nan")
+                totals[name] = {
+                    "map_total": map_total,
+                    "model_assisted_total": map_total + correction,
+                    "ci95_low": map_total + correction - 1.96 * se,
+                    "ci95_high": map_total + correction + 1.96 * se,
+                }
+
+        pred_rows = np.flatnonzero(predict)
+        for j, i in enumerate(pred_rows):
+            spec = kept_specs[i]
+            if bad_features[i]:
+                status.tile_failures["approximation"] = status.tile_failures.get("approximation", 0) + 1
+            nuclei_records.append(
+                add_tile_metadata({"nuclei_count": float(preds["nuclei_count"][j]), "approximated": True}, spec)
+            )
+            stain_records.append(
+                add_tile_metadata(
+                    {
+                        "IntensitySumPositive": float(preds["IntensitySumPositive"][j]),
+                        "NumberPositive": float(preds["NumberPositive"][j]),
+                        "NumberTotalPixels": int(totals_px[i]),
+                        "approximated": True,
+                    },
+                    spec,
+                )
+            )
+        for i in np.flatnonzero(zero):
+            spec = kept_specs[i]
+            nuclei_records.append(add_tile_metadata({"nuclei_count": 0.0, "approximated": "empty"}, spec))
+            stain_records.append(dict(make_skipped_stain_record(spec), approximated="empty"))
+
+        exact_grid = np.zeros(grid_shape, bool)
+        exact_grid[positions[is_exact, 0], positions[is_exact, 1]] = True
+        self._approximation_exact_grid = exact_grid
+        self._approximation_tiles = {
+            "positions": positions,
+            "is_exact": is_exact,
+            "empty_at_10x": empty,
+            "features": features,
+            "feature_names": np.array(APPROX_FEATURE_NAMES),
+        }
+        self.approximation_report = {
+            "fraction": self.approximate_fraction,
+            "options": opts,
+            "seed": APPROX_SEED,
+            "exact_tiles": int(is_exact.sum()),
+            "predicted_tiles": n_pred,
+            "empty_tiles_set_to_zero": int(zero.sum()),
+            "training_tiles": n_train,
+            "tiles_with_failed_features": int(bad_features.sum()),
+            "feature_magnification": opts["feature_magnification"],
+            "cross_validated_error_on_exact_tiles": cv,
+            "slide_totals": totals,
+            "fit_seconds": round(time.monotonic() - fit_started, 2),
+        }
+        log(f"Approximation models fitted in {self.approximation_report['fit_seconds']}s")
+        for name, m in cv.items():
+            t = totals[name]
+            log(
+                f"  estimated error {name}: r={m['r']:.3f} MAE={100*m['mae_rel_mean']:.0f}% of mean; "
+                f"slide total {t['model_assisted_total']:.4g} (95% CI {t['ci95_low']:.4g}-{t['ci95_high']:.4g})"
+            )
+
     def _run_tile_pipeline(self, status: SlideStatus) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-        ts = large_image.getTileSource(str(self.slide_path))
-        md = ts.getMetadata()
-        slide_size = (int(md.get("sizeX", 0)), int(md.get("sizeY", 0)))
-        tile_iterator = ts.tileIterator(
-            scale=dict(magnification=self.magnification),
-            tile_size=self.template_params["tile_size"],
-            tile_overlap=self.template_params["tile_overlap"],
-            format=large_image.tilesource.TILE_FORMAT_NUMPY,
-        )
+        slide = openslide.OpenSlide(str(self.slide_path))
+        slide_size = (int(slide.dimensions[0]), int(slide.dimensions[1]))
+        native_mag_raw = slide.properties.get(openslide.PROPERTY_NAME_OBJECTIVE_POWER)
+        if native_mag_raw:
+            native_mag = float(native_mag_raw)
+        else:
+            native_mag = float(self.magnification)
+            log("WARNING: slide has no objective power; assuming native magnification equals requested")
+        scale = float(self.magnification) / native_mag
+        slide.close()
+
         ppc_params_dict = self.template_params["positive_pixel_count"]
         mean_ref = std_ref = stain_matrix = None
         if self.run_nuclei_stage:
@@ -669,137 +1447,276 @@ class UnifiedSlideProcessor:
 
         stain_records: list[dict[str, Any]] = []
         nuclei_records: list[dict[str, Any]] = []
-        first_bands: int | None = None
-        processed = 0
-        skipped = 0
         started_at = time.monotonic()
-        total_tiles: int | None = None
         tissue_overlap_threshold = 0.0
         tissue_mask, thumb_size = build_thumbnail_tissue_mask(self.slide_path)
+        grid, analysis_size = plan_tile_grid(slide_size, scale, self.tile_size, self.magnification)
+        # The keep grid is built in analysis-pixel space so it lines up with the
+        # tile grid at any magnification.
         keep_grid = build_tile_keep_grid(
             tissue_mask,
             thumb_size,
-            slide_size,
+            analysis_size,
             self.tile_size,
             overlap_threshold=tissue_overlap_threshold,
             dilate_tiles=1,
         )
         tissue_coverage = float(tissue_mask.mean()) if tissue_mask.size else 0.0
-        kept_tiles = int(keep_grid.sum())
         total_grid_tiles = int(keep_grid.size)
+
+        # Only tissue tiles become work; the rest get zero records without being read.
+        kept_specs: list[dict[str, Any]] = []
+        for ty, row in enumerate(grid):
+            for tx, spec in enumerate(row):
+                if keep_grid[ty, tx]:
+                    kept_specs.append(spec)
+                    continue
+                if self.run_stain_stage:
+                    stain_records.append(make_skipped_stain_record(spec))
+                if self.run_nuclei_stage:
+                    nuclei_records.append(dict(add_tile_metadata({}, spec), nuclei_count=0))
+        kept_tiles = len(kept_specs)
+        skipped = total_grid_tiles - kept_tiles
 
         log(
             f"Starting tile pass for {self.slide_path.name}: "
             f"stages={','.join(self.enabled_stages)} "
-            f"magnification={self.magnification} tile_size={self.tile_size} workers={self.workers}"
+            f"magnification={self.magnification} (native {native_mag:g}) "
+            f"tile_size={self.tile_size} workers={self.workers}"
         )
         log(
             f"Thumbnail tissue mask ready: size={thumb_size[0]}x{thumb_size[1]} "
             f"coverage={tissue_coverage*100:.2f}% overlap_threshold={tissue_overlap_threshold:.4f}"
         )
-        log(f"Tile keep grid ready: kept={kept_tiles}/{total_grid_tiles} tiles")
+        log(f"Tile keep grid ready: kept={kept_tiles}/{total_grid_tiles} tiles (skipped {skipped} without reading)")
 
+        lut_started = time.monotonic()
+        normalization_stats = None
+        if self.run_nuclei_stage and self.nuclei_normalization == "slide":
+            normalization_stats = (*self._slide_lab_stats(kept_specs), mean_ref, std_ref)
+        pixel_lut = build_pixel_lut(
+            ppc.Parameters(**ppc_params_dict) if self.run_stain_stage else None,
+            stain_matrix if self.run_nuclei_stage and self.nuclei_normalization != "tile" else None,
+            normalization_stats,
+        )
+        log(
+            f"Pixel lookup table built in {time.monotonic() - lut_started:.1f}s "
+            f"(nuclei normalization: {self.nuclei_normalization})"
+        )
+
+        approx = self.approximate_fraction is not None and kept_tiles > 0
+        opts = self.approx_options
+        # Stratified sampling needs all features before choosing exact tiles. With random
+        # sampling the exact tiles run alongside the features (blank tiles found afterwards).
+        two_phase = approx and opts["sampling"] == "stratified"
+        exact_specs = kept_specs
+        feature_config = None
+        exact_index = np.arange(kept_tiles)
+        empty = np.zeros(kept_tiles, bool)
+        rng = np.random.default_rng(APPROX_SEED)
+        if approx:
+            if not (self.run_stain_stage and self.run_nuclei_stage):
+                raise ValueError("Approximation mode needs both the stain and nuclei stages")
+            approx_started = time.monotonic()
+            # Feature LUT: stain classes + raw hematoxylin foreground (no normalization)
+            # + dark-pixel bit (fast features).
+            params = ppc.Parameters(**ppc_params_dict)
+            if opts["fast_features"]:
+                feature_lut = cached_lut(
+                    {"kind": "pixel", "ppc": ppc_params_dict, "stain": DEFAULT_STAIN_MATRIX.tolist(),
+                     "threshold": NUCLEI_FOREGROUND_THRESHOLD, "dark_bit": True},
+                    lambda: build_pixel_lut(params, DEFAULT_STAIN_MATRIX, None, dark_bit=True),
+                )
+            elif self.nuclei_normalization == "none":
+                feature_lut = pixel_lut
+            else:
+                feature_lut = build_pixel_lut(params, DEFAULT_STAIN_MATRIX, None)
+            if self.nuclei_normalization == "tile":
+                pixel_lut = feature_lut  # superset of the stain-only table; extra bits unused in tile mode
+            hema_lut = None
+            if opts["fast_features"]:
+                hema_lut = cached_lut(
+                    {"kind": "hema", "stain": DEFAULT_STAIN_MATRIX.tolist()},
+                    lambda: build_hema_lut(DEFAULT_STAIN_MATRIX),
+                )
+            fslide = openslide.OpenSlide(str(self.slide_path))
+            target_ds = native_mag / float(opts["feature_magnification"])
+            feature_level = fslide.get_best_level_for_downsample(target_ds * 1.01)
+            feature_ds = float(fslide.level_downsamples[feature_level])
+            jpeg_tile = int(fslide.properties.get(f"openslide.level[{feature_level}].tile-width", 256))
+            fslide.close()
+            # Our tiles per stored JPEG tile along one axis at the feature level.
+            block_factor = max(1, int(round(jpeg_tile * feature_ds / (self.tile_size / scale))))
+            # Nuclei min size 100 px at analysis scale, scaled to the feature level.
+            blob_min_size = max(1, int(round(100 * (scale * feature_ds) ** -2)))
+            side = int(np.ceil(self.tile_size / scale / feature_ds))
+            feature_config = {
+                "level": feature_level,
+                "lut": feature_lut,
+                "hema_lut": hema_lut,
+                "full_pixels": side * side,
+                "blob_min_size": blob_min_size,
+            }
+            if not two_phase:
+                n_exact = self._n_exact(kept_tiles)
+                exact_index = np.sort(rng.choice(kept_tiles, size=n_exact, replace=False))
+                exact_specs = [kept_specs[i] for i in exact_index]
+            log(
+                f"Approximation mode (exact: {self.approximate_fraction:g}"
+                f"{' tiles' if self.approximate_fraction >= 1 else ' of tissue tiles'}): options={opts} "
+                f"features at level {feature_level} (downsample {feature_ds:.2f}); "
+                f"setup {time.monotonic() - approx_started:.1f}s"
+            )
+
+        reader_config = None
+        if self.reader == "fast" and abs(scale - 1.0) < 1e-9:
+            icc_started = time.monotonic()
+            rslide = openslide.OpenSlide(str(self.slide_path))
+            profile = rslide.properties.get("openslide.icc-size")
+            icc_lut = None
+            if rslide.color_profile is not None:
+                import hashlib
+
+                icc_bytes = rslide.color_profile.tobytes()
+                icc_lut = cached_lut(
+                    {"kind": "icc", "profile_sha1": hashlib.sha1(icc_bytes).hexdigest(), "intent": "perceptual"},
+                    lambda: build_icc_lut(rslide),
+                )
+            rslide.close()
+            reader_config = {"fast": True, "icc_lut": icc_lut}
+            log(
+                f"Fast reader: OpenSlide + ICC lookup (profile {'present, ' + str(profile) + ' bytes' if icc_lut is not None else 'absent'}) "
+                f"ready in {time.monotonic() - icc_started:.1f}s"
+            )
+        elif self.reader == "fast":
+            log("Fast reader needs native magnification; using large_image reader")
+
+        usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        processed = 0
+        first_bands: int | None = None
+        phase_times: dict[str, float] = {}
+
+        import multiprocessing
+
+        mp_context = multiprocessing.get_context(self.start_method)
+        if self.start_method == "forkserver":
+            # Import the heavy modules once in the server; workers fork from it.
+            mp_context.set_forkserver_preload([__name__])
         with cf.ProcessPoolExecutor(
             max_workers=self.workers,
+            mp_context=mp_context,
             initializer=_worker_init,
-            initargs=(ppc_params_dict if self.run_stain_stage else None, mean_ref, std_ref, stain_matrix),
+            initargs=(
+                str(self.slide_path),
+                float(self.magnification),
+                ppc_params_dict if self.run_stain_stage else None,
+                mean_ref,
+                std_ref,
+                stain_matrix,
+                pixel_lut,
+                self.nuclei_normalization,
+                feature_config,
+                reader_config,
+            ),
         ) as executor:
-            pending: set[cf.Future] = set()
-            iterator = iter(tile_iterator)
-            max_pending = max(1, self.workers * 2)
+            features = None
+            feature_futures = []
+            log("[timing] pool created")
+            if approx:
+                factor = block_factor if opts["fast_features"] else 1
+                if opts["fast_features"] and opts["feature_reads"] == "strips":
+                    groups = group_feature_items(kept_specs, blocks="strips", factor=factor)
+                    per_batch = 1  # one strip per task
+                else:
+                    groups = group_feature_items(kept_specs, blocks=opts["fast_features"], factor=factor)
+                    per_batch = max(1, APPROX_FEATURE_BATCH // (factor * factor))
+                feature_futures = [
+                    executor.submit(_feature_batch, groups[i : i + per_batch])
+                    for i in range(0, len(groups), per_batch)
+                ]
+                log(f"[timing] {len(feature_futures)} feature batches submitted (workers started)")
 
-            def submit_one(tile_info: dict[str, Any]) -> bool:
-                nonlocal processed, skipped, first_bands
-                if not should_keep_tile(tile_info, keep_grid, self.tile_size):
-                    coord = add_tile_metadata({}, tile_info)
-                    if self.run_stain_stage:
-                        stain_records.append(make_skipped_stain_record(tile_info))
-                    if self.run_nuclei_stage:
-                        nuclei_records.append(dict(coord, nuclei_count=0))
-                    if first_bands is None:
-                        tile_np = tile_info["tile"]
-                        first_bands = int(tile_np.shape[2]) if tile_np.ndim == 3 else 1
-                    processed += 1
-                    skipped += 1
-                    return False
-                pending.add(
-                    executor.submit(
-                        _process_tile_worker,
-                        tile_info,
-                        self.run_stain_stage,
-                        self.run_nuclei_stage,
-                    )
+            def collect_features() -> np.ndarray:
+                feats = np.full((len(kept_specs), len(APPROX_FEATURE_NAMES)), np.nan)
+                for future in feature_futures:
+                    for index, vec in future.result():
+                        if vec is not None:
+                            feats[index] = vec
+                return feats
+
+            if two_phase:
+                phase_started = time.monotonic()
+                features = collect_features()
+                log("[timing] features collected")
+                phase_times["features_s"] = round(time.monotonic() - phase_started, 2)
+                finite = np.isfinite(features).all(axis=1)
+                if opts["skip_empty"]:
+                    empty = finite & empty_at_low_res(np.nan_to_num(features))
+                candidates = np.flatnonzero(~empty)
+                n_exact = self._n_exact(len(candidates))
+                if opts["sampling"] == "stratified":
+                    exact_index = stratified_systematic_sample(np.nan_to_num(features), candidates, n_exact, rng)
+                else:
+                    exact_index = np.sort(rng.choice(candidates, size=n_exact, replace=False))
+                exact_specs = [kept_specs[i] for i in exact_index]
+                log(
+                    f"Sampled {len(exact_specs)} exact tiles from {len(candidates)} candidates "
+                    f"({int(empty.sum())} tiles empty at 10x set to zero)"
                 )
-                return True
 
-            iterator_exhausted = False
+            phase_started = time.monotonic()
+            eb = max(1, int(opts["exact_batch"])) if approx else TILE_BATCH_SIZE
+            batches = [exact_specs[i : i + eb] for i in range(0, len(exact_specs), eb)]
+            n_work = len(exact_specs)
+            progress_every = max(100, n_work // 20)
+            next_progress = progress_every
+            futures = [
+                executor.submit(_process_tile_batch, batch, self.run_stain_stage, self.run_nuclei_stage)
+                for batch in batches
+            ]
+            for future in cf.as_completed(futures):
+                for tile_result in future.result():
+                    processed += 1
+                    coord = tile_result["coord"]
+                    if first_bands is None:
+                        first_bands = tile_result["bands"]
+                    for stage_name, err in tile_result["errors"].items():
+                        status.tile_failures[stage_name] = status.tile_failures.get(stage_name, 0) + 1
+                        status.errors.setdefault(stage_name, []).append(err)
+                    if self.run_stain_stage:
+                        stain_records.append(tile_result["stain"] or dict(coord))
+                    if self.run_nuclei_stage:
+                        nuclei_records.append(tile_result["nuclei"] or dict(coord, nuclei_count=0))
 
-            def fill_pending() -> None:
-                nonlocal iterator_exhausted, total_tiles
-                while not iterator_exhausted and len(pending) < max_pending:
-                    try:
-                        tile_info = next(iterator)
-                        if total_tiles is None:
-                            total_tiles = tile_info.get("iterator_range", {}).get("position")
-                        submit_one(tile_info)
-                    except StopIteration:
-                        iterator_exhausted = True
-                        break
-
-            fill_pending()
-
-            if total_tiles:
-                log(f"Total tiles scheduled: {total_tiles}")
-            else:
-                log("Total tile count unavailable; reporting processed tiles only")
-
-            progress_every = 100
-            if total_tiles:
-                progress_every = max(100, int(total_tiles) // 20)
-
-            while pending or not iterator_exhausted:
-                if not pending:
-                    fill_pending()
-                    if not pending and iterator_exhausted:
-                        break
-                future = next(cf.as_completed(pending))
-                pending.remove(future)
-                tile_result = future.result()
-                processed += 1
-                coord = tile_result["coord"]
-                if first_bands is None:
-                    first_bands = tile_result["bands"]
-                for stage_name, err in tile_result["errors"].items():
-                    status.tile_failures[stage_name] = status.tile_failures.get(stage_name, 0) + 1
-                    status.errors.setdefault(stage_name, []).append(err)
-                if self.run_stain_stage:
-                    stain_records.append(tile_result["stain"] or dict(coord))
-                if self.run_nuclei_stage:
-                    nuclei_record = tile_result["nuclei"] or dict(coord, nuclei_count=0)
-                    nuclei_records.append(nuclei_record)
-                fill_pending()
-
-                if processed == 1 or processed % progress_every == 0 or (total_tiles and processed == total_tiles):
+                if processed >= next_progress or processed == n_work:
+                    next_progress += progress_every
                     elapsed = time.monotonic() - started_at
                     rate = processed / elapsed if elapsed > 0 else 0.0
-                    if total_tiles:
-                        pct = (processed / total_tiles) * 100.0
-                        remaining_tiles = max(0, total_tiles - processed)
-                        eta_seconds = remaining_tiles / rate if rate > 0 else 0.0
-                        log(
-                            f"Progress: {processed}/{total_tiles} tiles "
-                            f"({pct:.1f}%) skipped={skipped} elapsed={elapsed/60:.1f}m eta={eta_seconds/60:.1f}m"
-                        )
-                    else:
-                        log(
-                            f"Progress: {processed} tiles processed "
-                            f"skipped={skipped} elapsed={elapsed/60:.1f}m rate={rate:.2f} tiles/s"
-                        )
+                    eta_seconds = (n_work - processed) / rate if rate > 0 else 0.0
+                    pct = (processed / n_work) * 100.0 if n_work else 100.0
+                    log(
+                        f"Progress: {processed}/{n_work} exact tissue tiles ({pct:.1f}%) "
+                        f"elapsed={elapsed/60:.1f}m eta={eta_seconds/60:.1f}m"
+                    )
+            if approx and not two_phase:
+                features = collect_features()
+                if opts["skip_empty"]:
+                    finite = np.isfinite(features).all(axis=1)
+                    empty = finite & empty_at_low_res(np.nan_to_num(features))
+                    empty[exact_index] = False  # exact tiles keep their computed values
+            phase_times["exact_s"] = round(time.monotonic() - phase_started, 2)
+            log("[timing] exact tiles done")
+
+        if approx:
+            self._approximate_remaining(
+                status, kept_specs, exact_index, features, empty, stain_records, nuclei_records
+            )
+            self.approximation_report["phase_seconds"] = phase_times
 
         elapsed = time.monotonic() - started_at
-        child_usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        cpu_user = float(child_usage.ru_utime)
-        cpu_sys = float(child_usage.ru_stime)
+        usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu_user = float(usage_after.ru_utime - usage_before.ru_utime)
+        cpu_sys = float(usage_after.ru_stime - usage_before.ru_stime)
         cpu_total = cpu_user + cpu_sys
         denom = elapsed * max(1, self.workers)
         efficiency = (cpu_total / denom) if denom > 0 else 0.0
@@ -810,7 +1727,7 @@ class UnifiedSlideProcessor:
         log(f"Tile CPU time (children total): {cpu_total:.1f}s")
         log(f"Parallelism efficiency: {efficiency:.2f}")
 
-        return stain_records, nuclei_records, first_bands or 3
+        return stain_records, nuclei_records, first_bands or 4
 
     def run(self) -> SlideStatus:
         status = SlideStatus(enabled=self.enabled_stages)
@@ -869,6 +1786,9 @@ class UnifiedSlideProcessor:
                         self.reference_image,
                         bands,
                         self.tile_size,
+                        normalization=(
+                            "none" if self.nuclei_normalization == "none" else f"reinhard-{self.nuclei_normalization}"
+                        ),
                     )
                     status.success["nuclei"] = True
             except Exception as exc:
@@ -878,6 +1798,12 @@ class UnifiedSlideProcessor:
                 if self.run_nuclei_stage:
                     status.success.setdefault("nuclei", False)
                     status.errors.setdefault("nuclei", []).append(str(exc))
+
+        if self.approximation_report is not None:
+            with open(self.output_root / "approximation.json", "w") as f:
+                json.dump(self.approximation_report, f, indent=2)
+            np.save(self.output_root / "approximation_exact_tiles.npy", self._approximation_exact_grid)
+            np.savez_compressed(self.output_root / "approximation_tiles.npz", **self._approximation_tiles)
 
         if self.run_clahe_stage or self.run_stain_stage or self.run_nuclei_stage:
             try:
