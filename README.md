@@ -9,6 +9,21 @@ It can run three stages:
 
 By default, `--all` runs all three.
 
+`stain` and `nuclei` run in one of two modes:
+- **exact** (default): every tissue tile is processed at full resolution. Output is identical to the
+  original implementation, but faster (104.7 s -> 68.4 s on a 13k-tile test slide, 8 workers).
+- **approximation** (`--approximate`): 1000 tiles are processed exactly, the rest are predicted from
+  cheap 10x features, with an error estimate and 95% CI on slide totals (~13-16 s per slide). See
+  [Approximation Mode](#approximation-mode).
+
+| Slide (tissue tiles) | Original | Exact now | Approximation |
+|---|---|---|---|
+| Slide 1 (13,107) | 104.7 s | 68.4 s | 13.1 s |
+| Slide 2 (28,517) | - | 141.3 s | 16.3 s |
+
+Approximation accuracy on these two slides vs the exact output: nuclei per tile r = 0.97 / 0.95, stain per
+tile r = 0.99, slide totals within about 1-3%.
+
 ## Files
 
 - [run_slide.py](run_slide.py): run the pipeline for one slide
@@ -131,9 +146,12 @@ Input:
 - tile size
 
 What happens:
-- `large_image` opens the slide
-- `tileIterator(...)` walks across the slide
-- each tile is returned as a NumPy array
+- the tile grid is planned once from the thumbnail tissue mask, in analysis-magnification coordinates
+  (this fixes an earlier mismatch when the analysis magnification differed from the scan)
+- only tiles with tissue are sent to the workers; each worker reads its own tiles
+- `--reader fast` (default): OpenSlide `read_region` + the slide's ICC profile applied through a cached
+  lookup table. Pixel-identical to `large_image`, which also applies the ICC profile by default.
+- `--reader large_image`: the original `large_image` `getRegion` path
 - tile metadata is preserved:
   - tile coordinates
   - global coordinates
@@ -154,7 +172,11 @@ Input:
 - positive pixel count parameters
 
 What is calculated:
-- `histomicstk.segmentation.positive_pixel_count.count_image(...)`
+- `histomicstk.segmentation.positive_pixel_count.count_image(...)` results, looked up from a precomputed
+  table of all 2^24 RGB colours (built once per parameter set, cached in `~/.cache/histoprocessor`,
+  override with `HISTOPROCESSOR_CACHE`). Identical output, no per-pixel HSI maths.
+- note: `NumberPositive` / `PercentagePositive` are histomicstk's middle ("positive") band only;
+  weak and strong pixels are counted separately by histomicstk and are not included
 - per-tile staining metrics including values like:
   - `IntensitySumPositive`
   - `NumberPositive`
@@ -191,19 +213,20 @@ What is calculated per tile:
 - remove alpha channel if present
 - check one shared tile keep-mask derived from the thumbnail tissue mask
 - skip only tiles with zero tissue-mask support in that precomputed grid
-- apply Reinhard color normalization
-  - this normalizes tile color distribution to match a reference tile
-  - goal: reduce stain/color variation across slides
+- apply Reinhard color normalization (`--nuclei-normalization`)
+  - `tile` (default, original behaviour): statistics of each tile are matched to the reference tile.
+    Note: on tiles that are mostly glass this amplifies noise and can create a few false nuclei.
+  - `slide`: statistics measured once per slide (64 random tissue tiles); faster, not identical
+  - `none`: no normalization
 - perform color deconvolution
   - separate stain channels using a stain matrix
 - extract hematoxylin channel
   - this acts as the nuclei-focused channel
 - threshold foreground
-- fill holes
-- remove small objects
-- remove small holes
-- run connected-component labeling
-- count labeled nuclei objects
+- fill holes, remove small objects (area <= 100 px), remove small holes (area <= 50 px), count
+  8-connected objects. Implemented with OpenCV connected components; matches scikit-image 0.26 exactly
+  (0 of 600 test tiles differ). Older scikit-image versions use "< size" instead of "<= size", so counts
+  can differ slightly between environments.
 
 What happens after all tiles:
 - nuclei counts are written into a 2D tile-grid density map
@@ -225,13 +248,11 @@ Output:
 
 ### 6. Parallelism
 
-The tile branch currently uses:
-- `ProcessPoolExecutor`
-- one process per worker
-- one shared tile iterator in the parent process
-- stain/nuclei computation in child processes
-
-This is meant to avoid GIL-limited CPU parallelism for the heavy per-tile work.
+The tile branch uses:
+- `ProcessPoolExecutor`, one process per worker (`--workers`)
+- workers started with `fork` by default (`--start-method`; `spawn` re-imports everything and is slower)
+- each worker opens the slide once and reads its own tiles
+- OpenCV's own thread pool is switched off (`cv2.setNumThreads(0)`), as it crashes in forked workers
 
 ### 7. Logging and Performance Signals
 
@@ -249,6 +270,23 @@ These help answer:
 - is it mostly waiting on slide I/O?
 - are multiple workers actually being used effectively?
 - how many tiles were skipped by the tissue mask
+
+## Approximation Mode
+
+`--approximate [N_OR_FRACTION]` (default 1000 when given without a value; a value below 1 is a fraction).
+
+1. Read every tissue tile at 10x (level 1) in strips and compute 22 cheap features: stain-class fractions,
+   haematoxylin foreground and histogram, blob count, tissue fraction, colour means and spreads.
+2. Tiles with no tissue and no stain at 10x are set to 0 (blank glass).
+3. Pick N tiles by stratified systematic sampling over the features and run the exact pipeline on them.
+4. Fit models on those tiles: nuclei with gradient-boosted trees; stain with a linear model on the 10x
+   stain fractions plus a boosted residual using neighbour-tile means.
+5. Predict the other tiles, write the usual maps, and write `approximation.json` with 3-fold
+   cross-validated error on the exact tiles and model-assisted slide totals with a 95% CI.
+
+Extra outputs: `approximation.json`, `approximation_exact_tiles.npy`, `approximation_tiles.npz`
+(tile positions, which tiles are exact, blank-at-10x, features). Switches can be changed with
+`--approx-options '{"...": ...}'`.
 
 ## Environment
 
@@ -329,6 +367,13 @@ Run the whole `images/` folder:
   --all
 ```
 
+Approximation mode for a whole folder:
+
+```bash
+python ./run_folder.py ../../images ../../histoprocessor_outputs/approx_batch \
+  --stain --nuclei --workers 8 --approximate
+```
+
 Example with explicit parameters:
 
 ```bash
@@ -358,6 +403,10 @@ Example with explicit parameters:
 - `--tile-size`
 - `--magnification`
 - `--reference-image`
+- `--nuclei-normalization {tile,slide,none}` (default `tile`)
+- `--approximate [N_OR_FRACTION]` and `--approx-options JSON`
+- `--reader {fast,large_image}` (default `fast`)
+- `--start-method {spawn,fork,forkserver}` (default `fork`)
 - `--force` for `run_folder.py`
 
 ## Logging
