@@ -35,6 +35,40 @@ def main() -> int:
         default=None,
         help="Reference tile .npy used for nuclei normalization",
     )
+    parser.add_argument(
+        "--nuclei-normalization",
+        choices=["tile", "slide", "none"],
+        default="tile",
+        help="Reinhard normalization per tile (original, slow), once per slide (fast), or none (fast)",
+    )
+    parser.add_argument(
+        "--approximate",
+        type=float,
+        nargs="?",
+        const=1000,
+        default=None,
+        metavar="N_OR_FRACTION",
+        help="Approximation mode: compute N tissue tiles exactly (default 1000; a value below 1 "
+        "is a fraction, e.g. 0.1) and predict the rest from 10x features; "
+        "writes approximation.json with the estimated error",
+    )
+    parser.add_argument(
+        "--reader",
+        choices=["fast", "large_image"],
+        default="fast",
+        help="Tile reader: fast (OpenSlide + ICC lookup, pixel-identical) or large_image",
+    )
+    parser.add_argument(
+        "--start-method",
+        choices=["spawn", "fork", "forkserver"],
+        default="fork",
+        help="How worker processes start: spawn (re-import everything), fork (copy the main process), forkserver",
+    )
+    parser.add_argument(
+        "--approx-options",
+        default=None,
+        help='JSON overrides for approximation switches, e.g. \'{"fast_features": true}\'',
+    )
     args = parser.parse_args()
 
     if __package__ in {None, ""}:
@@ -56,6 +90,11 @@ def main() -> int:
         magnification=args.magnification,
         tile_size=args.tile_size,
         workers=args.workers,
+        nuclei_normalization=args.nuclei_normalization,
+        approximate_fraction=args.approximate,
+        approx_options=json.loads(args.approx_options) if args.approx_options else None,
+        start_method=args.start_method,
+        reader=args.reader,
         **kwargs,
     )
     status = processor.run()
