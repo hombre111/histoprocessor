@@ -63,6 +63,14 @@ OD_LUT = -np.log10((np.arange(256, dtype=np.float32) + 1.0) / 256.0)
 DAB_W = INV[:, 1].astype(np.float32)          # DAB = OD_r*w0 + OD_g*w1 + OD_b*w2 (no BLAS threads)
 
 
+H_W = INV[:, 0].astype(np.float32)
+R_W = INV[:, 2].astype(np.float32)
+
+
+def od_channel(rgb, w):
+    return OD_LUT[rgb[..., 0]] * w[0] + OD_LUT[rgb[..., 1]] * w[1] + OD_LUT[rgb[..., 2]] * w[2]
+
+
 def dab(rgb):
     return (OD_LUT[rgb[..., 0]] * DAB_W[0] + OD_LUT[rgb[..., 1]] * DAB_W[1] + OD_LUT[rgb[..., 2]] * DAB_W[2])
 
@@ -126,7 +134,9 @@ def objects_in_block(rgb, um_px):
         elong = float(max(rw, rh) / max(min(rw, rh), 1.0))
         hue = float(hsv[..., 0][y:y + h, x:x + w][sub].mean())        # OpenCV hue 0-180 (DAB brown ~10-20)
         dcv = float(dd.std() / max(md, 1e-6))                          # granularity: DAB variation inside the object
-        out.append((float(cen[i, 0]), float(cen[i, 1]), float(a_um[i]), md, md - mb, float(solidity), ms, mx, elong, hue, dcv))
+        px = rgb[y:y + h, x:x + w][sub]
+        hod = float(od_channel(px, H_W).mean()); rod = float(od_channel(px, R_W).mean())
+        out.append((float(cen[i, 0]), float(cen[i, 1]), float(a_um[i]), md, md - mb, float(solidity), ms, mx, elong, hue, dcv, hod, rod))
     return out
 
 
@@ -234,7 +244,8 @@ def _object_rows(objs, um_px_level0):
     cnt = Counter(keys)
     rows = [{"x0": round(o[0]), "y0": round(o[1]), "area_um2": round(o[2], 1), "dab": round(o[3], 3), "contrast": round(o[4], 3),
              "solidity": round(o[5], 2), "saturation": round(o[6], 2), "dab_p90": round(o[7], 3), "in_cluster": int(cnt[k] > CLUSTER_N),
-             "elongation": round(o[8], 2), "hue": round(o[9], 1), "dab_cv": round(o[10], 3)}
+             "elongation": round(o[8], 2), "hue": round(o[9], 1), "dab_cv": round(o[10], 3),
+             "h_od": round(o[11], 3), "resid_od": round(o[12], 3)}
             for o, k in zip(objs, keys)]
     for r in rows:
         r["label"] = label_object(r)
@@ -244,7 +255,7 @@ def _object_rows(objs, um_px_level0):
 def _write_objects(od, rows):
     with open(od / "objects.csv", "w", newline="") as fh:
         wtr = csv.DictWriter(fh, ["x0", "y0", "area_um2", "dab", "contrast", "solidity", "saturation", "dab_p90", "in_cluster",
-                                  "elongation", "hue", "dab_cv", "label"])
+                                  "elongation", "hue", "dab_cv", "h_od", "resid_od", "label"])
         wtr.writeheader(); wtr.writerows(rows)
 
 
