@@ -24,6 +24,11 @@ from histomicstk.saliency.tissue_detection import get_tissue_mask
 from skimage import measure, morphology
 import scipy as sp
 
+try:
+    from .ome_reader import open_slide
+except ImportError:  # run as a script (run_slide.py puts this folder on sys.path)
+    from ome_reader import open_slide
+
 
 # OpenCV's internal thread pool does not survive fork() (segfault in workers on macOS),
 # and parallelism comes from the worker processes anyway.
@@ -102,7 +107,7 @@ def _worker_init(
 ) -> None:
     global _worker_fast_slide, _worker_icc_lut
     if reader_config is not None and reader_config.get("fast"):
-        _worker_fast_slide = openslide.OpenSlide(slide_path)
+        _worker_fast_slide = open_slide(slide_path)
         _worker_icc_lut = reader_config.get("icc_lut")
     global _worker_ppc_params, _worker_mean_ref, _worker_std_ref, _worker_stain_matrix
     global _worker_tile_source, _worker_magnification, _worker_pixel_lut, _worker_nuclei_normalization
@@ -112,7 +117,7 @@ def _worker_init(
         global _worker_feature_slide, _worker_feature_level, _worker_feature_downsample
         global _worker_feature_lut, _worker_feature_full_pixels, _worker_feature_hema_lut
         _worker_feature_hema_lut = feature_config.get("hema_lut")
-        _worker_feature_slide = openslide.OpenSlide(slide_path)
+        _worker_feature_slide = open_slide(slide_path)
         _worker_feature_level = int(feature_config["level"])
         _worker_feature_downsample = float(_worker_feature_slide.level_downsamples[_worker_feature_level])
         _worker_feature_lut = feature_config["lut"]
@@ -127,7 +132,8 @@ def _worker_init(
     # decoding runs on every core and only tile coordinates cross processes.
     # large_image applies the slide's ICC profile (-> sRGB, perceptual) by default;
     # the fast reader reproduces that with a lookup table (pixel-identical).
-    _worker_tile_source = large_image.getTileSource(slide_path, noCache=True)
+    # Only the large_image reader needs it (opening an OME-TIFF this way is slow; the fast reader never uses it).
+    _worker_tile_source = None if _worker_fast_slide is not None else large_image.getTileSource(slide_path, noCache=True)
     _worker_magnification = magnification
 
 
@@ -591,7 +597,7 @@ def build_thumbnail_tissue_mask(
     dilate_kernel: int = 31,
     close_kernel: int = 9,
 ) -> tuple[np.ndarray, tuple[int, int]]:
-    slide = openslide.OpenSlide(str(slide_path))
+    slide = open_slide(str(slide_path))
     thumb = np.array(slide.associated_images["thumbnail"])
     img_gray = cv2.cvtColor(thumb, cv2.COLOR_RGB2GRAY)
     raw_labeled, _ = get_tissue_mask(255 - img_gray)
@@ -971,7 +977,7 @@ def save_stain_preview(
         return None
 
     arr = np.nan_to_num(arrays[metric_name].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    slide = openslide.OpenSlide(str(slide_path))
+    slide = open_slide(str(slide_path))
     thumbnail = np.array(slide.associated_images["thumbnail"])
     th_h, th_w = thumbnail.shape[:2]
 
@@ -1037,7 +1043,7 @@ def save_nuclei_outputs(
     stem = slide_path.stem
     np.save(output_dir / "nuclei_density_map.npy", density_map)
 
-    slide = openslide.OpenSlide(str(slide_path))
+    slide = open_slide(str(slide_path))
     thumbnail = np.array(slide.associated_images["thumbnail"])
     th_h, th_w = thumbnail.shape[:2]
 
@@ -1084,7 +1090,7 @@ def write_sample_metadata(
     nuclei_meta: dict[str, Any] | None,
 ) -> None:
     sample_output_dir.mkdir(parents=True, exist_ok=True)
-    slide = openslide.OpenSlide(str(slide_path))
+    slide = open_slide(str(slide_path))
     thumbnail = np.array(slide.associated_images["thumbnail"])
     th_h, th_w = thumbnail.shape[:2]
     metadata = {
@@ -1129,7 +1135,7 @@ def save_clahe_output(
     thresh: int = 13,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    slide = openslide.OpenSlide(str(slide_path))
+    slide = open_slide(str(slide_path))
     thumb = np.array(slide.associated_images["thumbnail"])
     img_gray = cv2.cvtColor(thumb, cv2.COLOR_RGB2GRAY)
     labeled, _ = get_tissue_mask(255 - img_gray)
@@ -1429,7 +1435,7 @@ class UnifiedSlideProcessor:
             )
 
     def _run_tile_pipeline(self, status: SlideStatus) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-        slide = openslide.OpenSlide(str(self.slide_path))
+        slide = open_slide(str(self.slide_path))
         slide_size = (int(slide.dimensions[0]), int(slide.dimensions[1]))
         native_mag_raw = slide.properties.get(openslide.PROPERTY_NAME_OBJECTIVE_POWER)
         if native_mag_raw:
@@ -1539,7 +1545,7 @@ class UnifiedSlideProcessor:
                     {"kind": "hema", "stain": DEFAULT_STAIN_MATRIX.tolist()},
                     lambda: build_hema_lut(DEFAULT_STAIN_MATRIX),
                 )
-            fslide = openslide.OpenSlide(str(self.slide_path))
+            fslide = open_slide(str(self.slide_path))
             target_ds = native_mag / float(opts["feature_magnification"])
             feature_level = fslide.get_best_level_for_downsample(target_ds * 1.01)
             feature_ds = float(fslide.level_downsamples[feature_level])
@@ -1571,7 +1577,7 @@ class UnifiedSlideProcessor:
         reader_config = None
         if self.reader == "fast" and abs(scale - 1.0) < 1e-9:
             icc_started = time.monotonic()
-            rslide = openslide.OpenSlide(str(self.slide_path))
+            rslide = open_slide(str(self.slide_path))
             profile = rslide.properties.get("openslide.icc-size")
             icc_lut = None
             if rslide.color_profile is not None:
