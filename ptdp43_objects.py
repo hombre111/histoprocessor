@@ -52,6 +52,14 @@ INK_GROW_UM = 10.7          # margin added around marker ink
 SCREEN_OD = None            # e.g. 0.30: first read the ~1 um/px level and run the counter only on cells whose max DAB
 SCREEN_CELL = 512           # >= SCREEN_OD (level-0 px per cell, ~134 um). Pilot (10 slides, results/18): 0.30 keeps
 SCREEN_PAD = 64             # ~5% of tissue and 2325 of 2327 full-run objects. PAD = context read around each cell.
+# Blood-context filter (results/20). Off by default (None). Rule F: MIN_SAT 0, BLOOD_TAN_MAX 0.02, RIM_RB_MIN 5.
+#   tan_frac: fraction of 'tan' pixels (DAB OD 0.08-0.30, haematoxylin OD < 0.15) in a BLOOD_WIN_UM window around the
+#             object, objects (DAB >= GROW_OD, dilated 3 px) excluded -> red cells / blood / pigment haze around it
+#   rim_rb:   mean R - mean B of the object + 2 px ring, pixels with total OD 0.15-1.0 only (unsaturated: colour still
+#             measurable on near-black inclusions); NaN if < 5 such pixels (then the rim test is not applied)
+BLOOD_TAN_MAX = None
+RIM_RB_MIN = None
+BLOOD_WIN_UM = 67.0
 
 
 def _odd(n):
@@ -116,6 +124,14 @@ def objects_in_block(rgb, um_px):
         return []
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     sat = hsv[..., 1].astype(np.float32) / 255
+    # blood context: integral images of tan pixels and of valid (non-object) pixels
+    hh = od_channel(rgb, H_W)
+    objm = cv2.dilate(grow, np.ones((7, 7), np.uint8)).astype(bool)
+    tan = ((d >= 0.08) & (d < 0.30) & (hh < 0.15) & ~objm).astype(np.float64)
+    it_tan, it_val = cv2.integral(tan), cv2.integral((~objm).astype(np.float64))
+    half = int(round(BLOOD_WIN_UM / 2 / um_px))
+    totod = OD_LUT[rgb].sum(-1)
+    H_, W_ = d.shape
     out = []
     for i in cand:
         x, y, w, h = st[i, :4]
@@ -130,13 +146,27 @@ def objects_in_block(rgb, um_px):
         ms = float(sat[y:y + h, x:x + w][sub].mean())
         if solidity < SOLIDITY or ms < MIN_SAT:
             continue
+        cx_, cy_ = int(cen[i, 0]), int(cen[i, 1])
+        x0_, y0_, x1_, y1_ = max(0, cx_ - half), max(0, cy_ - half), min(W_, cx_ + half), min(H_, cy_ + half)
+        nval = it_val[y1_, x1_] - it_val[y0_, x1_] - it_val[y1_, x0_] + it_val[y0_, x0_]
+        tan_frac = float((it_tan[y1_, x1_] - it_tan[y0_, x1_] - it_tan[y1_, x0_] + it_tan[y0_, x0_]) / max(nval, 1.0))
+        if BLOOD_TAN_MAX is not None and tan_frac >= BLOOD_TAN_MAX:
+            continue
+        rx0, ry0 = max(0, x - 2), max(0, y - 2); rx1, ry1 = min(W_, x + w + 2), min(H_, y + h + 2)
+        ring = cv2.dilate((lab[ry0:ry1, rx0:rx1] == i).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        tt = totod[ry0:ry1, rx0:rx1]
+        rp = rgb[ry0:ry1, rx0:rx1][ring & (tt > 0.15) & (tt < 1.0)].astype(np.float32)
+        rim_rb = float(rp[:, 0].mean() - rp[:, 2].mean()) if len(rp) >= 5 else float("nan")
+        if RIM_RB_MIN is not None and rim_rb == rim_rb and rim_rb < RIM_RB_MIN:
+            continue
         (rw, rh) = cv2.minAreaRect(max(cnt, key=cv2.contourArea))[1]
         elong = float(max(rw, rh) / max(min(rw, rh), 1.0))
         hue = float(hsv[..., 0][y:y + h, x:x + w][sub].mean())        # OpenCV hue 0-180 (DAB brown ~10-20)
         dcv = float(dd.std() / max(md, 1e-6))                          # granularity: DAB variation inside the object
         px = rgb[y:y + h, x:x + w][sub]
         hod = float(od_channel(px, H_W).mean()); rod = float(od_channel(px, R_W).mean())
-        out.append((float(cen[i, 0]), float(cen[i, 1]), float(a_um[i]), md, md - mb, float(solidity), ms, mx, elong, hue, dcv, hod, rod))
+        out.append((float(cen[i, 0]), float(cen[i, 1]), float(a_um[i]), md, md - mb, float(solidity), ms, mx, elong, hue, dcv, hod, rod,
+                    tan_frac, rim_rb))
     return out
 
 
@@ -245,7 +275,7 @@ def _object_rows(objs, um_px_level0):
     rows = [{"x0": round(o[0]), "y0": round(o[1]), "area_um2": round(o[2], 1), "dab": round(o[3], 3), "contrast": round(o[4], 3),
              "solidity": round(o[5], 2), "saturation": round(o[6], 2), "dab_p90": round(o[7], 3), "in_cluster": int(cnt[k] > CLUSTER_N),
              "elongation": round(o[8], 2), "hue": round(o[9], 1), "dab_cv": round(o[10], 3),
-             "h_od": round(o[11], 3), "resid_od": round(o[12], 3)}
+             "h_od": round(o[11], 3), "resid_od": round(o[12], 3), "tan_frac": round(o[13], 4), "rim_rb": round(o[14], 1)}
             for o, k in zip(objs, keys)]
     for r in rows:
         r["label"] = label_object(r)
@@ -255,7 +285,7 @@ def _object_rows(objs, um_px_level0):
 def _write_objects(od, rows):
     with open(od / "objects.csv", "w", newline="") as fh:
         wtr = csv.DictWriter(fh, ["x0", "y0", "area_um2", "dab", "contrast", "solidity", "saturation", "dab_p90", "in_cluster",
-                                  "elongation", "hue", "dab_cv", "h_od", "resid_od", "label"])
+                                  "elongation", "hue", "dab_cv", "h_od", "resid_od", "tan_frac", "rim_rb", "label"])
         wtr.writeheader(); wtr.writerows(rows)
 
 
